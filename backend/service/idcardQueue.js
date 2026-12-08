@@ -8,25 +8,10 @@ const IdcardBatch = require('../model/IdCard/IdcardBatch');
 const IdcardData = require('../model/IdCard/IdcardData');
 const IdcardTemplate = require('../model/IdCard/IdcardTemplate');
 const { createIdcardPdf } = require('../helper/idcardPdf');
+const { normalizeRows, parseWorksheet } = require('../helper/idcardExcel');
 
 const { redisConnection } = require('../config/Redis');
 const idcardQueue = new Queue('idcard-generation', { connection: redisConnection });
-
-const aliases = { name: 'name', 'student name': 'name', student: 'name', class: 'className', 'class name': 'className', pen: 'penNo', 'pen no': 'penNo', roll: 'rollNo', 'roll no': 'rollNo', father: 'fatherName', 'father name': 'fatherName', mother: 'motherName', 'mother name': 'motherName', dob: 'dob', 'date of birth': 'dob', contact: 'contact', phone: 'contact', address: 'address', photo: 'photo', 'photo url': 'photo', image: 'photo', 'image url': 'photo', 'id card image': 'photo' };
-const imageUrl = value => {
-  const url = String(value || '').trim();
-  const match = url.match(/drive\.google\.com\/file\/d\/([^/]+)/i) || url.match(/[?&]id=([^&]+)/i);
-  return match ? `https://drive.google.com/uc?export=view&id=${match[1]}` : url;
-};
-
-function normalizeRows(rows) {
-  return rows.map(row => Object.entries(row).reduce((data, [key, value]) => {
-    const normalized = String(key).trim().toLowerCase().replace(/[_-]+/g, ' ');
-    const field = aliases[normalized] || key;
-    data[field] = field === 'photo' ? imageUrl(value) : value == null ? '' : String(value);
-    return data;
-  }, {})).filter(row => Object.values(row).some(Boolean));
-}
 
 let workerInstance = null;
 
@@ -91,4 +76,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { idcardQueue, normalizeRows, startIdcardWorker };
+module.exports = { idcardQueue, normalizeRows, parseWorksheet, startIdcardWorker };

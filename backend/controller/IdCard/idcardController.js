@@ -1,8 +1,9 @@
 const XLSX = require('xlsx');
+const mongoose = require('mongoose');
 const IdcardTemplate = require('../../model/IdCard/IdcardTemplate');
 const IdcardData = require('../../model/IdCard/IdcardData');
 const IdcardBatch = require('../../model/IdCard/IdcardBatch');
-const { idcardQueue, normalizeRows } = require('../../service/idcardQueue');
+const { idcardQueue, parseWorksheet } = require('../../service/idcardQueue');
 const fs = require('fs');
 const path = require('path');
 
@@ -23,27 +24,32 @@ async function saveTemplate(req, res) {
 
 async function deleteTemplate(req, res) {
   try {
-    const activeBatch = await IdcardBatch.exists({ template: req.params.templateId, owner: req.user._id, status: { $in: ['queued', 'processing'] } });
+    const activeBatch = await IdcardBatch.exists({ template: req.params.templateId, status: { $in: ['queued', 'processing'] } });
     if (activeBatch) return res.status(409).json({ success: false, message: 'This template is being used by an active generation batch.' });
-    const deleted = await IdcardTemplate.findOneAndDelete({ _id: req.params.templateId, owner: req.user._id });
+    const deleted = await IdcardTemplate.findByIdAndDelete(req.params.templateId);
     if (!deleted) return res.status(404).json({ success: false, message: 'Template not found' });
     res.json({ success: true, templateId: req.params.templateId });
   } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
 async function listTemplates(req, res) {
-  const templates = await IdcardTemplate.find({ owner: req.user._id }).sort({ updatedAt: -1 }).lean();
-  res.json({ success: true, templates });
+  try {
+    const templates = await IdcardTemplate.find({})
+      .populate('owner', 'name email')
+      .sort({ updatedAt: -1 })
+      .lean();
+    res.json({ success: true, templates });
+  } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
 async function uploadWorkbook(req, res) {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'Excel file is required' });
     if (!req.body.templateId) return res.status(400).json({ success: false, message: 'templateId is required' });
-    const template = await IdcardTemplate.findOne({ _id: req.body.templateId, owner: req.user._id });
+    const template = await IdcardTemplate.findById(req.body.templateId);
     if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
     const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const rows = normalizeRows(XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { defval: '' }));
+    const rows = parseWorksheet(workbook.Sheets[workbook.SheetNames[0]]);
     if (!rows.length) return res.status(400).json({ success: false, message: 'No student records found' });
     const batch = await IdcardBatch.create({ owner: req.user._id, template: template._id, total: rows.length });
     await IdcardData.insertMany(rows.map((row, index) => ({ ...row, batch: batch._id, owner: req.user._id, rowNumber: index + 2, isUpdated: true })));
@@ -52,9 +58,9 @@ async function uploadWorkbook(req, res) {
   } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
-async function checkAndAutoFinalizeBatch(batchId, ownerId) {
+async function checkAndAutoFinalizeBatch(batchId) {
   try {
-    const batch = await IdcardBatch.findOne({ _id: batchId, owner: ownerId });
+    const batch = await IdcardBatch.findById(batchId);
     if (!batch || batch.status === 'completed') return batch;
     const pending = await IdcardData.countDocuments({ batch: batchId, generationStatus: { $in: ['pending', 'processing'] } });
     if (pending === 0 && batch.total > 0) {
@@ -80,43 +86,62 @@ async function checkAndAutoFinalizeBatch(batchId, ownerId) {
 }
 
 async function batchStatus(req, res) {
-  let batch = await IdcardBatch.findOne({ _id: req.params.batchId, owner: req.user._id }).lean();
-  if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
-  if (batch.status === 'processing' && batch.generated >= batch.total && batch.total > 0) {
-    const healed = await checkAndAutoFinalizeBatch(batch._id, req.user._id);
-    if (healed) batch = healed.toObject ? healed.toObject() : healed;
-  }
-  res.json({ success: true, batch });
+  try {
+    let batch = await IdcardBatch.findById(req.params.batchId)
+      .populate('owner', 'name email')
+      .lean();
+    if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
+    if (batch.status === 'processing' && batch.generated >= batch.total && batch.total > 0) {
+      const healed = await checkAndAutoFinalizeBatch(batch._id);
+      if (healed) {
+        batch = await IdcardBatch.findById(req.params.batchId)
+          .populate('owner', 'name email')
+          .lean();
+      }
+    }
+    res.json({ success: true, batch });
+  } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
 async function batchDetail(req, res) {
-  let batch = await IdcardBatch.findOne({ _id: req.params.batchId, owner: req.user._id })
-    .populate('template')
-    .lean();
-  if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
-  if (batch.status === 'processing' && batch.generated >= batch.total && batch.total > 0) {
-    const healed = await checkAndAutoFinalizeBatch(batch._id, req.user._id);
-    if (healed) batch = await IdcardBatch.findOne({ _id: req.params.batchId, owner: req.user._id }).populate('template').lean();
-  }
-  const students = await IdcardData.find({ batch: batch._id })
-    .select('-owner -batch -__v')
-    .sort({ rowNumber: 1 })
-    .lean();
-  res.json({ success: true, batch, template: batch.template, students });
+  try {
+    let batch = await IdcardBatch.findById(req.params.batchId)
+      .populate('template')
+      .populate('owner', 'name email')
+      .lean();
+    if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
+    if (batch.status === 'processing' && batch.generated >= batch.total && batch.total > 0) {
+      const healed = await checkAndAutoFinalizeBatch(batch._id);
+      if (healed) {
+        batch = await IdcardBatch.findById(req.params.batchId)
+          .populate('template')
+          .populate('owner', 'name email')
+          .lean();
+      }
+    }
+    const students = await IdcardData.find({ batch: batch._id })
+      .select('-owner -batch -__v')
+      .sort({ rowNumber: 1 })
+      .lean();
+    res.json({ success: true, batch, template: batch.template, students });
+  } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
 async function listBatches(req, res) {
-  const batches = await IdcardBatch.find({ owner: req.user._id })
-    .populate('template', 'name section session templateClassName')
-    .sort({ createdAt: -1 })
-    .limit(50)
-    .lean();
-  res.json({ success: true, batches });
+  try {
+    const batches = await IdcardBatch.find({})
+      .populate('owner', 'name email')
+      .populate('template', 'name section session templateClassName')
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    res.json({ success: true, batches });
+  } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
 async function regenerateBatch(req, res) {
   try {
-    const batch = await IdcardBatch.findOne({ _id: req.params.batchId, owner: req.user._id });
+    const batch = await IdcardBatch.findById(req.params.batchId);
     if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
     if (['queued', 'processing'].includes(batch.status)) return res.status(409).json({ success: false, message: 'This batch is already generating.' });
     const rows = await IdcardData.find({ batch: batch._id }).select('_id').lean();
@@ -131,6 +156,33 @@ async function regenerateBatch(req, res) {
   } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 }
 
+function removePublicFile(relativePath) {
+  if (!relativePath) return;
+  const publicRoot = path.resolve(__dirname, '..', '..', 'public');
+  const fullPath = path.resolve(publicRoot, String(relativePath).replace(/^\/+/, ''));
+  if (!fullPath.startsWith(publicRoot + path.sep)) return;
+  if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+}
+
+async function deleteBatch(req, res) {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.batchId)) {
+      return res.status(400).json({ success: false, message: 'Invalid batch ID' });
+    }
+    const batch = await IdcardBatch.findById(req.params.batchId);
+    if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
+    if (['queued', 'processing'].includes(batch.status)) {
+      return res.status(409).json({ success: false, message: 'Cannot delete a batch while it is generating.' });
+    }
+    const rows = await IdcardData.find({ batch: batch._id }).select('_id pdfPath').lean();
+    removePublicFile(batch.pdfPath || `/idcards/${batch._id}.pdf`);
+    rows.forEach(row => removePublicFile(row.pdfPath || `/idcards/${batch._id}-${row._id}.pdf`));
+    const deletedStudents = await IdcardData.deleteMany({ batch: batch._id });
+    await IdcardBatch.findByIdAndDelete(batch._id);
+    res.json({ success: true, batchId: req.params.batchId, deletedStudents: deletedStudents.deletedCount || 0 });
+  } catch (error) { res.status(500).json({ success: false, message: error.message }); }
+}
+
 async function verifyStudent(req, res) {
   try {
     const rawId = (req.params.identifier || req.query.id || req.query.pen || '').trim();
@@ -138,7 +190,6 @@ async function verifyStudent(req, res) {
       return res.status(400).json({ success: false, message: 'Student PEN Number or Verification ID is required.' });
     }
 
-    const mongoose = require('mongoose');
     let query;
     if (mongoose.Types.ObjectId.isValid(rawId)) {
       query = { _id: rawId };
@@ -195,4 +246,4 @@ async function verifyStudent(req, res) {
   }
 }
 
-module.exports = { saveTemplate, listTemplates, deleteTemplate, uploadWorkbook, batchStatus, batchDetail, listBatches, regenerateBatch, verifyStudent };
+module.exports = { saveTemplate, listTemplates, deleteTemplate, uploadWorkbook, batchStatus, batchDetail, listBatches, regenerateBatch, deleteBatch, verifyStudent };
