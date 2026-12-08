@@ -171,6 +171,7 @@ router.get('/idcard/batches/:batchId', authCheck, checkAdmin, idcardController.b
 router.get('/idcard/batches/:batchId/detail', authCheck, checkAdmin, idcardController.batchDetail);
 router.get('/idcard/batches', authCheck, checkAdmin, idcardController.listBatches);
 router.post('/idcard/batches/:batchId/regenerate', authCheck, checkAdmin, idcardController.regenerateBatch);
+router.delete('/idcard/batches/:batchId', authCheck, checkAdmin, idcardController.deleteBatch);
 // Public ID Card Verification - no authentication required
 router.get('/idcard/verify/:identifier', idcardController.verifyStudent);
 router.get('/idcard/verify', idcardController.verifyStudent);
